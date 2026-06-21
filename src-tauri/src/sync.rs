@@ -2,15 +2,13 @@ use crate::db::{now, Database};
 use crate::error::{AppError, AppResult};
 use crate::models::{SyncConfig, SyncSetupInput};
 use async_trait::async_trait;
-use aws_config::BehaviorVersion;
-use aws_credential_types::Credentials;
-use aws_sdk_s3::{config::Region, primitives::ByteStream, Client as S3Client};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, Key, XChaCha20Poly1305, XNonce};
 use rand::{rngs::OsRng, RngCore};
 use regex::Regex;
-use reqwest::{Client, Method, StatusCode};
+use reqwest::{Client, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 const SERVICE: &str = "com.dainguyen.briefly";
@@ -80,7 +78,7 @@ impl SyncService {
 
 enum ObjectStore {
     WebDav { client:Client,base:String,username:Option<String>,password:String },
-    S3 { client:S3Client,bucket:String,prefix:String },
+    S3 { client:Client,endpoint:String,bucket:String,prefix:String,region:String,access_key:String,secret_key:String },
 }
 
 impl ObjectStore {
@@ -89,10 +87,7 @@ impl ObjectStore {
             "webdav"=>Ok(Self::WebDav{client:http.clone(),base:join_path(&config.endpoint,config.prefix.as_deref().unwrap_or("briefly")),username:config.username.clone(),password:get_secret("webdav_password").unwrap_or_default()}),
             "s3"=>{
                 let access=get_secret("s3_access_key")?;let secret=get_secret("s3_secret_key")?;
-                let credentials=Credentials::new(access,secret,None,None,"briefly");
-                let sdk=aws_config::defaults(BehaviorVersion::latest()).region(Region::new(config.region.clone().unwrap_or_else(||"us-east-1".into()))).credentials_provider(credentials).endpoint_url(&config.endpoint).load().await;
-                let s3_config=aws_sdk_s3::config::Builder::from(&sdk).force_path_style(true).build();
-                Ok(Self::S3{client:S3Client::from_conf(s3_config),bucket:config.bucket.clone().ok_or_else(||AppError::InvalidInput("S3 bucket is required".into()))?,prefix:config.prefix.clone().unwrap_or_else(||"briefly".into())})
+                Ok(Self::S3{client:http.clone(),endpoint:config.endpoint.clone(),bucket:config.bucket.clone().ok_or_else(||AppError::InvalidInput("S3 bucket is required".into()))?,prefix:config.prefix.clone().unwrap_or_else(||"briefly".into()),region:config.region.clone().unwrap_or_else(||"us-east-1".into()),access_key:access,secret_key:secret})
             }
             _=>Err(AppError::InvalidInput("unknown sync backend".into())),
         }
@@ -110,15 +105,15 @@ trait StoreOps {
 impl StoreOps for ObjectStore {
     async fn put(&self,key:&str,bytes:Vec<u8>)->AppResult<()> { match self {
         Self::WebDav{client,base,username,password}=>{let mut req=client.put(join_path(base,key));if let Some(user)=username{req=req.basic_auth(user,Some(password));}let response=req.body(bytes).send().await?;if !response.status().is_success(){return Err(AppError::Sync(format!("WebDAV PUT returned {}",response.status())));}Ok(())},
-        Self::S3{client,bucket,prefix}=>{client.put_object().bucket(bucket).key(join_key(prefix,key)).body(ByteStream::from(bytes)).send().await.map_err(|error|AppError::Sync(error.to_string()))?;Ok(())}
+        Self::S3{client,endpoint,bucket,prefix,region,access_key,secret_key}=>{let response=s3_request(client,endpoint,bucket,&join_key(prefix,key),region,access_key,secret_key,Method::PUT,None,bytes).await?;if !response.status().is_success(){return Err(AppError::Sync(format!("S3 PUT returned {}",response.status())));}Ok(())}
     }}
     async fn get(&self,key:&str)->AppResult<Option<Vec<u8>>> { match self {
         Self::WebDav{client,base,username,password}=>{let mut req=client.get(join_path(base,key));if let Some(user)=username{req=req.basic_auth(user,Some(password));}let response=req.send().await?;if response.status()==StatusCode::NOT_FOUND{return Ok(None);}if !response.status().is_success(){return Err(AppError::Sync(format!("WebDAV GET returned {}",response.status())));}Ok(Some(response.bytes().await?.to_vec()))},
-        Self::S3{client,bucket,prefix}=>match client.get_object().bucket(bucket).key(join_key(prefix,key)).send().await {Ok(response)=>Ok(Some(response.body.collect().await.map_err(|error|AppError::Sync(error.to_string()))?.into_bytes().to_vec())),Err(error)=>{let message=error.to_string();if message.contains("NoSuchKey")||message.contains("404"){Ok(None)}else{Err(AppError::Sync(message))}}}
+        Self::S3{client,endpoint,bucket,prefix,region,access_key,secret_key}=>{let response=s3_request(client,endpoint,bucket,&join_key(prefix,key),region,access_key,secret_key,Method::GET,None,Vec::new()).await?;if response.status()==StatusCode::NOT_FOUND{return Ok(None);}if !response.status().is_success(){return Err(AppError::Sync(format!("S3 GET returned {}",response.status())));}Ok(Some(response.bytes().await?.to_vec()))}
     }}
     async fn list(&self,prefix:&str)->AppResult<Vec<String>> { match self {
         Self::WebDav{client,base,username,password}=>{let method=Method::from_bytes(b"PROPFIND").map_err(|error|AppError::Sync(error.to_string()))?;let mut req=client.request(method,join_path(base,prefix)).header("Depth","1");if let Some(user)=username{req=req.basic_auth(user,Some(password));}let response=req.send().await?;if !response.status().is_success(){return Err(AppError::Sync(format!("WebDAV PROPFIND returned {}",response.status())));}let body=response.text().await?;let regex=Regex::new(r"(?i)<[^>]*href[^>]*>([^<]+)</[^>]*href>").map_err(|error|AppError::Sync(error.to_string()))?;Ok(regex.captures_iter(&body).filter_map(|capture|capture.get(1)).filter_map(|value|value.as_str().split('/').filter(|part|!part.is_empty()).next_back()).filter(|name|name.ends_with(".json.enc")).map(|name|format!("devices/{name}")).collect())},
-        Self::S3{client,bucket,prefix:root}=>{let full_prefix=join_key(root,prefix);let response=client.list_objects_v2().bucket(bucket).prefix(&full_prefix).send().await.map_err(|error|AppError::Sync(error.to_string()))?;Ok(response.contents().iter().filter_map(|item|item.key()).map(|key|key.strip_prefix(&format!("{}/",root.trim_matches('/'))).unwrap_or(key).to_owned()).collect())}
+        Self::S3{client,endpoint,bucket,prefix:root,region,access_key,secret_key}=>{let full_prefix=join_key(root,prefix);let query=format!("list-type=2&prefix={}",aws_uri_encode(&full_prefix,true));let response=s3_request(client,endpoint,bucket,"",region,access_key,secret_key,Method::GET,Some(&query),Vec::new()).await?;if !response.status().is_success(){return Err(AppError::Sync(format!("S3 LIST returned {}",response.status())));}let body=response.text().await?;let regex=Regex::new(r"(?s)<Key>(.*?)</Key>").map_err(|error|AppError::Sync(error.to_string()))?;Ok(regex.captures_iter(&body).filter_map(|capture|capture.get(1)).map(|value|value.as_str()).map(|key|key.strip_prefix(&format!("{}/",root.trim_matches('/'))).unwrap_or(key).to_owned()).collect())}
     }}
 }
 
@@ -130,6 +125,22 @@ fn load_master_key()->AppResult<[u8;32]>{let value=BASE64.decode(get_secret(MAST
 fn random_bytes<const N:usize>()->[u8;N]{let mut bytes=[0u8;N];OsRng.fill_bytes(&mut bytes);bytes}
 fn join_path(base:&str,path:&str)->String{format!("{}/{}",base.trim_end_matches('/'),path.trim_matches('/'))}
 fn join_key(prefix:&str,key:&str)->String{format!("{}/{}",prefix.trim_matches('/'),key.trim_matches('/'))}
+async fn s3_request(client:&Client,endpoint:&str,bucket:&str,key:&str,region:&str,access_key:&str,secret_key:&str,method:Method,query:Option<&str>,body:Vec<u8>)->AppResult<Response>{
+    use hmac::{Hmac,Mac};
+    let encoded_key=key.split('/').filter(|part|!part.is_empty()).map(|part|aws_uri_encode(part,false)).collect::<Vec<_>>().join("/");
+    let mut url=url::Url::parse(&format!("{}/{}/{}",endpoint.trim_end_matches('/'),aws_uri_encode(bucket,false),encoded_key)).map_err(|error|AppError::Sync(error.to_string()))?;
+    if let Some(query)=query{url.set_query(Some(query));}
+    let host=match url.port(){Some(port)=>format!("{}:{port}",url.host_str().unwrap_or_default()),None=>url.host_str().unwrap_or_default().to_owned()};
+    let timestamp=chrono::Utc::now();let amz_date=timestamp.format("%Y%m%dT%H%M%SZ").to_string();let date=timestamp.format("%Y%m%d").to_string();
+    let payload_hash=hex::encode(Sha256::digest(&body));let canonical_query=url.query().unwrap_or_default();let canonical_headers=format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");let signed_headers="host;x-amz-content-sha256;x-amz-date";
+    let canonical_request=format!("{}\n{}\n{}\n{}\n{}\n{}",method.as_str(),url.path(),canonical_query,canonical_headers,signed_headers,payload_hash);
+    let scope=format!("{date}/{region}/s3/aws4_request");let string_to_sign=format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",hex::encode(Sha256::digest(canonical_request.as_bytes())));
+    fn sign(key:&[u8],data:&str)->Vec<u8>{let mut mac=<Hmac::<Sha256> as hmac::Mac>::new_from_slice(key).expect("HMAC accepts any key length");mac.update(data.as_bytes());mac.finalize().into_bytes().to_vec()}
+    let date_key=sign(format!("AWS4{secret_key}").as_bytes(),&date);let region_key=sign(&date_key,region);let service_key=sign(&region_key,"s3");let signing_key=sign(&service_key,"aws4_request");let signature=hex::encode(sign(&signing_key,&string_to_sign));
+    let authorization=format!("AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}");
+    client.request(method,url).header("host",host).header("x-amz-date",amz_date).header("x-amz-content-sha256",payload_hash).header("authorization",authorization).body(body).send().await.map_err(AppError::from)
+}
+fn aws_uri_encode(value:&str,keep_slash:bool)->String{value.bytes().map(|byte|match byte{b'A'..=b'Z'|b'a'..=b'z'|b'0'..=b'9'|b'-'|b'_'|b'.'|b'~'=>char::from(byte).to_string(),b'/' if keep_slash=>"/".into(),_=>format!("%{byte:02X}")}).collect()}
 fn set_secret(account:&str,value:&str)->AppResult<()>{keyring::Entry::new(SERVICE,account).map_err(|error|AppError::Keyring(error.to_string()))?.set_password(value).map_err(|error|AppError::Keyring(error.to_string()))}
 fn get_secret(account:&str)->AppResult<String>{keyring::Entry::new(SERVICE,account).map_err(|error|AppError::Keyring(error.to_string()))?.get_password().map_err(|error|AppError::Keyring(error.to_string()))}
 
@@ -139,4 +150,3 @@ mod tests {
     #[test]
     fn envelope_and_snapshot_round_trip(){let master=random_bytes::<32>();let envelope=wrap_master_key(&master,"correct horse battery staple").unwrap();let restored=unwrap_master_key(&serde_json::to_vec(&envelope).unwrap(),"correct horse battery staple").unwrap();assert_eq!(master,restored);let blob=encrypt_blob(&master,b"private news",b"test").unwrap();assert_eq!(decrypt_blob(&master,&blob,b"test").unwrap(),b"private news");assert!(decrypt_blob(&master,&blob,b"wrong").is_err());}
 }
-
